@@ -353,6 +353,7 @@ class OTAgent(flax.struct.PyTreeNode):
         batch_size = ex_observations.shape[0]
         assert ex_observations.shape[1] == config['horizon_length'], (ex_observations.shape, config['horizon_length'])
 
+        assert config['K'] > 0, config['K']
         # +1 for forward comparisons starting one later (as next observation is
         # already used in TD update)
         num_transitions_around = config['K'] + 1 

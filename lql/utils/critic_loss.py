@@ -480,7 +480,7 @@ def get_tdn_critic_loss(
 
 @jaxtyped(typechecker=beartype)
 def get_ot_hinge_loss_for_critic(
-    q: Float[Array, 'critic batch'],
+    q: Float[Array, 'batch'],
     q_forward: Float[Array, 'batch seq_K'],
     q_backward: Float[Array, 'batch seq_K'],
     rewards: Float[Array, 'batch seq'],
@@ -628,7 +628,7 @@ def get_ot_critic_loss(
     # vmap across ensemble dimension
     hinge_loss_per_critic, hinge_info_per_critic = jax.vmap(
         get_ot_hinge_loss_for_critic,
-        in_axes=(0, None, None, None, None, None, None, None, None, None),
+        in_axes=(0, None, None, None, None, None, None, None),
     )(
         q,
         q_forward,

@@ -1,6 +1,6 @@
 import jax
 import jax.numpy as jnp
-from lql.utils.critic_loss import get_tdn_critic_loss, get_lql_critic_loss
+from lql.utils.critic_loss import get_tdn_critic_loss, get_lql_critic_loss, get_ot_critic_loss
 from einops import rearrange
 
 def make_synthetic_data(
@@ -155,3 +155,46 @@ def test_lql_tdn_equivalence_action_chunking():
     )[0]
 
     assert jnp.allclose(tdn_loss, lql_loss, atol=1e-5), f"TDn loss: {tdn_loss}, LQL loss: {lql_loss}"
+
+
+def test_ot_td_equivalence_weight_0():
+    """
+    When n=0 (TD-n) and hinge weight = 0 (OT), OT and TD loss should be equivalent
+    """
+    discount = 0.95
+    batch_size = 64
+    num_critics = 2
+    K = 2
+    seq_len = (K + 1) * 2 + 1
+
+    q, q_a_star_next, rewards, completion_mask, continuation_mask = make_synthetic_data(
+        batch_size=batch_size,
+        seq_len=seq_len,
+        num_critics=num_critics,
+    )
+
+    mid_idx = seq_len // 2
+
+    tdn_loss = get_tdn_critic_loss(
+        q[:, :, mid_idx],
+        q_a_star_next[:, mid_idx],
+        rewards[:, mid_idx:mid_idx+1], 
+        (~completion_mask[:, mid_idx:mid_idx+1]).astype(float), # uses terminals / masks convention
+        (~continuation_mask[:, mid_idx:mid_idx+1]).astype(float), 
+        discount
+    )[0]
+    ot_loss = get_ot_critic_loss(
+        q[:, :, mid_idx],
+        q_a_star_next[:, mid_idx],
+        # Use first critic here as dummy value
+        q[0, :, mid_idx+2:mid_idx+2+K], # forward values
+        q[0, :, mid_idx-K:mid_idx], # backward values
+        rewards,
+        completion_mask,
+        continuation_mask,
+        discount,
+        K=K,
+        hinge_loss_weight=0.0,
+    )[0]
+
+    assert jnp.allclose(tdn_loss, ot_loss, atol=1e-5), f"TDn loss: {tdn_loss}, OT loss: {ot_loss}"
