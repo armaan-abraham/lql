@@ -80,6 +80,9 @@ def get_chunk_utils(
 
 @jaxtyped(typechecker=beartype)
 def all_between(A: Bool[Array, 'n']) -> Bool[Array, 'n n']:
+    """
+    i,j is exclusive of i and j
+    """
 
     n = A.shape[0]
     
@@ -101,6 +104,11 @@ def all_between(A: Bool[Array, 'n']) -> Bool[Array, 'n n']:
     B = range_sum == range_len
     
     return B
+
+
+# ****************************************************
+# ********************** LQL *************************
+# ****************************************************
 
 
 @jaxtyped(typechecker=beartype)
@@ -395,6 +403,11 @@ def get_lql_critic_loss(
     return td_loss + hinge_loss * hinge_loss_weight, info
 
 
+# ************************************************
+# ******************** TDn ***********************
+# ************************************************
+
+
 @jaxtyped(typechecker=beartype)
 def get_tdn_target_q_idx(
     terminals: Float[Array, 'batch seq'],
@@ -458,4 +471,197 @@ def get_tdn_critic_loss(
     }
 
     return q_loss, info
+
+
+# **********************************************
+# ******************* OT ***********************
+# **********************************************
+
+
+@jaxtyped(typechecker=beartype)
+def get_ot_hinge_loss_for_critic(
+    q: Float[Array, 'critic batch'],
+    q_forward: Float[Array, 'batch seq_K'],
+    q_backward: Float[Array, 'batch seq_K'],
+    rewards: Float[Array, 'batch seq'],
+    completion_mask: Bool[Array, 'batch seq'],
+    continuation_mask: Bool[Array, 'batch seq'],
+    discount: float,
+    K: int,
+) -> Tuple[Float[Array, ''], Dict]:
+
+    batch_size, seq_len = rewards.shape
     
+    utils_to_seq_end = get_utils_to_seq_end(
+        rewards,
+        discount,
+    )
+
+    mid_idx = seq_len // 2
+
+    continuations_between = jax.vmap(all_between, in_axes=0)(
+        continuation_mask
+    )
+    assert continuations_between.shape == (batch_size, seq_len, seq_len)
+
+    # Compute observed->expected utilities from middle to each forward q
+    # Compute observed utility from middle to each forward q position using rewards
+    mid_to_forward_off_util = (
+        # Select mid but keep dim for broadcast
+        utils_to_seq_end[:, mid_idx : mid_idx + 1] -
+        discount ** jnp.arange(2, 2 + K) * 
+        utils_to_seq_end[:, mid_idx + 2 : mid_idx + 2 + K] 
+    )
+    assert mid_to_forward_off_util.shape == (batch_size, K)
+    # Add forward q to get lower bounds 
+    lower_bounds = (
+        mid_to_forward_off_util + 
+        discount ** jnp.arange(2, 2 + K) * q_forward * (
+            # We're using obs (not next_obs), so use completion from previous
+            # transition
+            1.0 - completion_mask[:, mid_idx + 1 : mid_idx + 1 + K].astype(q_forward.dtype)
+        )
+    )
+
+    # Compute valid mask for each middle q to forward q comparison
+    # All transitions between middle and each forward q must be continuations
+    # (including middle, excluding forward q)
+    lower_bounds_valid = (
+        continuation_mask[:, mid_idx : mid_idx + 1] &
+        continuations_between[:, mid_idx, mid_idx + 2 : mid_idx + 2 + K]
+    )
+    assert lower_bounds_valid.shape == (batch_size, K)
+
+    # Select maximum valid observed->expected utility out of forwards
+    max_lower_bound = jnp.max(jnp.where(
+        lower_bounds_valid,
+        lower_bounds,
+        -jnp.inf,
+    ), axis=1)
+
+    # Compute squared error to forward (only if valid)
+    # If the closest forward q is valid, then the rest are valid
+    lower_bound_error_valid = lower_bounds_valid[:, 0]
+    lower_bound_loss_denom = jnp.maximum(jnp.sum(lower_bound_error_valid.astype(jnp.int32)), 1)
+    lower_bound_loss = jnp.sum(jnp.where(
+        lower_bound_error_valid,
+        jnp.maximum(max_lower_bound - q, 0.0) ** 2,
+        0.0,
+    )) / lower_bound_loss_denom
+
+    # Compute observed utility from each backward q to middle using rewards
+    backward_to_mid_off_util = (
+        utils_to_seq_end[:, mid_idx - K : mid_idx] - 
+        discount ** jnp.arange(K, 0, -1) * utils_to_seq_end[:, mid_idx : mid_idx + 1]
+    )
+    assert backward_to_mid_off_util.shape == (batch_size, K)
+
+    # Upper bounds are computed by subtracting the intermediate utils from the
+    # earlier q values and dividing by the discount compounded between the
+    # earlier q value position and middle. This looks different from the lql
+    # loss because here we want to compute the upper bounds explicitly so we can
+    # choose the minimum before computing the error to reduce the number of
+    # errors we compute, whereas in lql we take the average over all upper bound
+    # errors so implicit upper bounds in the comparisons are fine.
+
+    upper_bounds = (
+        (q_backward - backward_to_mid_off_util) / discount ** jnp.arange(K, 0, -1)
+    )
+
+    # Compute valid mask for each backward q to middle q comparison
+    # All transitions between each backward and middle must be continuations
+    # (including backward, excluding middle)
+    upper_bounds_valid = (
+        continuation_mask[:, mid_idx - K : mid_idx] &
+        continuations_between[:, mid_idx - K : mid_idx, mid_idx]
+    )
+    assert upper_bounds_valid.shape == (batch_size, K)
+
+    # Select minimum valid upper bound
+    min_upper_bound = jnp.min(jnp.where(
+        upper_bounds_valid,
+        upper_bounds,
+        jnp.inf,
+    ), axis=1)
+
+    # Compute squared error to backward (only if valid)
+    # If an upper bound is valid, later upper bounds are valid.
+    upper_bound_error_valid = upper_bounds_valid[:, -1]
+    upper_bound_loss_denom = jnp.maximum(jnp.sum(upper_bound_error_valid.astype(jnp.int32)), 1)
+    upper_bound_loss = jnp.sum(jnp.where(
+        # Check if at least one valid upper bound; 
+        upper_bound_error_valid,
+        jnp.maximum(q - min_upper_bound, 0.0) ** 2,
+        0.0,
+    )) / upper_bound_loss_denom
+
+    return lower_bound_loss + upper_bound_loss, {
+        "lower_bound_loss": lower_bound_loss,
+        "upper_bound_loss": upper_bound_loss,
+        "num_valid_lower_bound_terms": lower_bound_loss_denom,
+        "num_valid_upper_bound_terms": upper_bound_loss_denom,
+    }
+
+
+@jaxtyped(typechecker=beartype)
+def get_ot_critic_loss(
+    q: Float[Array, 'critic batch'],
+    v_next: Float[Array, 'batch'],
+    q_forward: Float[Array, 'batch seq_K'],
+    q_backward: Float[Array, 'batch seq_K'],
+    rewards: Float[Array, 'batch seq'],
+    completion_mask: Bool[Array, 'batch seq'],
+    continuation_mask: Bool[Array, 'batch seq'],
+    discount: float,
+    K: int,
+    hinge_loss_weight: float = 1.0,
+) -> Tuple[Float[Array, ''], Dict]:
+    """
+    """
+    num_critics = q.shape[0]
+    batch_size, seq_len = rewards.shape
+    mid_idx = seq_len // 2
+
+    # Set completions to discontinuations
+    continuation_mask = continuation_mask & ~completion_mask
+
+    # vmap across ensemble dimension
+    hinge_loss_per_critic, hinge_info_per_critic = jax.vmap(
+        get_ot_hinge_loss_for_critic,
+        in_axes=(0, None, None, None, None, None, None, None, None, None),
+    )(
+        q,
+        q_forward,
+        q_backward,
+        rewards,
+        completion_mask,
+        continuation_mask,
+        discount,
+        K,
+    )
+    assert hinge_loss_per_critic.shape == (num_critics,)
+    assert all(v.shape[0] == num_critics for v in hinge_info_per_critic.values())
+    hinge_loss = jnp.mean(hinge_loss_per_critic)
+    hinge_info = jax.tree_util.tree_map(jnp.mean, hinge_info_per_critic)
+
+    # Compute td loss
+    td_targets = rewards[:, mid_idx] + v_next * discount * (1.0 - completion_mask[:, mid_idx].astype(float))
+    td_loss = jnp.mean(jnp.square(q - td_targets))
+
+    info = {
+        "td_loss": td_loss,
+        "td_loss/td_target_mean": td_targets.mean(),
+        "hinge_loss": hinge_loss,
+    }
+    
+    for k, v in hinge_info.items():
+        info[f"hinge_loss/{k}"] = v
+
+    return td_loss + hinge_loss * hinge_loss_weight, info
+
+
+if __name__ == "__main__":
+    A = jnp.array([
+        1, 0, 1, 1
+    ], dtype=bool)
+    print(all_between(A).astype(int))

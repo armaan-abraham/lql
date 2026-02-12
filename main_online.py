@@ -54,6 +54,7 @@ flags.DEFINE_integer('horizon_length', 5, 'Number of transitions sampled in each
 flags.DEFINE_bool('sparse', False, "make the task sparse reward")
 
 flags.DEFINE_bool('save_all_online_states', False, "save all trajectories to npy")
+flags.DEFINE_bool('count_flops', False, "count FLOPs in agent.batch_update via XLA cost analysis")
 
 class LoggingHelper:
     def __init__(self, csv_loggers, wandb_logger):
@@ -177,6 +178,7 @@ def main(_):
 
     # Online RL
     update_info = {}
+    total_update_time = 0.0
     for i in tqdm.tqdm(range(1, FLAGS.online_steps + 1)):
         log_step += 1
         online_rng, key = jax.random.split(online_rng)
@@ -244,23 +246,34 @@ def main(_):
             ob = next_ob
 
         if i >= FLAGS.start_training:
-            dataset_batch = train_dataset.sample_contiguous(config['batch_size'] // 2 * FLAGS.utd_ratio, 
+            update_start = time.time()
+            dataset_batch = train_dataset.sample_contiguous(config['batch_size'] // 2 * FLAGS.utd_ratio,
                         sequence_length=FLAGS.horizon_length)
-            replay_batch = replay_buffer.sample_contiguous(FLAGS.utd_ratio * config['batch_size'] // 2, 
+            replay_batch = replay_buffer.sample_contiguous(FLAGS.utd_ratio * config['batch_size'] // 2,
                 sequence_length=FLAGS.horizon_length)
-            
+
             for k in dataset_batch:
                 assert dataset_batch[k].shape == replay_batch[k].shape, (k, dataset_batch[k].shape, replay_batch[k].shape)
-            
+
             batch = {k: np.concatenate([
-                dataset_batch[k].reshape((FLAGS.utd_ratio, config["batch_size"] // 2) + dataset_batch[k].shape[1:]), 
+                dataset_batch[k].reshape((FLAGS.utd_ratio, config["batch_size"] // 2) + dataset_batch[k].shape[1:]),
                 replay_batch[k].reshape((FLAGS.utd_ratio, config["batch_size"] // 2) + replay_batch[k].shape[1:])], axis=1) for k in dataset_batch}
 
             agent, update_info["online_agent"] = agent.batch_update(batch)
-            
+            jax.block_until_ready((agent, update_info["online_agent"]))
+            total_update_time += time.time() - update_start
+
+            if FLAGS.count_flops and i == FLAGS.start_training:
+                compiled = agent.batch_update.lower(agent, batch).compile()
+                cost = compiled.cost_analysis()
+                total_flops = sum(item['flops'] for item in cost)
+                print(f"FLOPs per batch_update: {total_flops:.2e}")
+                wandb.summary["flops_per_batch_update"] = total_flops
+
         if i % FLAGS.log_interval == 0:
             for key, info in update_info.items():
                 logger.log(info, key, step=log_step)
+            wandb.log({"total_update_time": total_update_time}, step=log_step)
             update_info = {}
 
         if (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0):

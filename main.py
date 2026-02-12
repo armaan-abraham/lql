@@ -55,6 +55,7 @@ flags.DEFINE_integer('horizon_length', 5, 'Number of transitions sampled in each
 flags.DEFINE_bool('sparse', False, "make the task sparse reward")
 
 flags.DEFINE_bool('save_all_online_states', False, "save all trajectories to npy")
+flags.DEFINE_bool('count_flops', False, "count FLOPs in agent.update via XLA cost analysis")
 
 class LoggingHelper:
     def __init__(self, csv_loggers, wandb_logger):
@@ -162,7 +163,12 @@ def main(_):
         wandb_logger=wandb,
     )
 
+    assert FLAGS.eval_interval % FLAGS.log_interval == 0, "eval_interval must be a multiple of log_interval"
+    assert FLAGS.save_interval <= 0 or FLAGS.save_interval % FLAGS.log_interval == 0, "save_interval must be a multiple of log_interval"
+
     offline_init_time = time.time()
+    total_update_time = 0.0
+    last_log_time = time.time()
     # Offline RL
     for i in tqdm.tqdm(range(1, FLAGS.offline_steps + 1)):
         log_step += 1
@@ -183,28 +189,39 @@ def main(_):
 
         agent, offline_info = agent.update(batch)
 
-        if i % FLAGS.log_interval == 0:
-            logger.log(offline_info, "offline_agent", step=log_step)
-        
-        # saving
-        if FLAGS.save_interval > 0 and i % FLAGS.save_interval == 0:
-            save_agent(agent, FLAGS.save_dir, log_step)
+        if FLAGS.count_flops and i == 1:
+            compiled = agent.update.lower(agent, batch).compile()
+            cost = compiled.cost_analysis()
+            total_flops = sum(item['flops'] for item in cost)
+            print(f"FLOPs per update: {total_flops:.2e}")
+            wandb.summary["flops_per_update"] = total_flops
 
-        # eval
-        if i == FLAGS.offline_steps - 1 or \
-            (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0):
-            # during eval, the action chunk is executed fully
-            eval_info, _, renders = evaluate(
-                agent=agent,
-                env=eval_env,
-                action_dim=example_batch["actions"].shape[-1],
-                num_eval_episodes=FLAGS.eval_episodes,
-                num_video_episodes=FLAGS.video_episodes,
-                video_frame_skip=FLAGS.video_frame_skip,
-            )
-            if len(renders) > 0:
-                eval_info['video'] = get_wandb_video(renders)
-            logger.log(eval_info, "eval", step=log_step)
+        if i % FLAGS.log_interval == 0 or i == FLAGS.offline_steps - 1:
+            jax.block_until_ready((agent, offline_info))
+            total_update_time += time.time() - last_log_time
+            logger.log(offline_info, "offline_agent", step=log_step)
+            wandb.log({"total_update_time": total_update_time}, step=log_step)
+
+            # saving
+            if FLAGS.save_interval > 0 and i % FLAGS.save_interval == 0:
+                save_agent(agent, FLAGS.save_dir, log_step)
+
+            # eval
+            if i == FLAGS.offline_steps - 1 or \
+                (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0):
+                eval_info, _, renders = evaluate(
+                    agent=agent,
+                    env=eval_env,
+                    action_dim=example_batch["actions"].shape[-1],
+                    num_eval_episodes=FLAGS.eval_episodes,
+                    num_video_episodes=FLAGS.video_episodes,
+                    video_frame_skip=FLAGS.video_frame_skip,
+                )
+                if len(renders) > 0:
+                    eval_info['video'] = get_wandb_video(renders)
+                logger.log(eval_info, "eval", step=log_step)
+
+            last_log_time = time.time()
 
     # transition from offline to online
     replay_buffer = ReplayBuffer.create_from_initial_dataset(
@@ -286,16 +303,20 @@ def main(_):
             ob = next_ob
 
         if i >= FLAGS.start_training:
-            batch = replay_buffer.sample_contiguous(config['batch_size'] * FLAGS.utd_ratio, 
+            update_start = time.time()
+            batch = replay_buffer.sample_contiguous(config['batch_size'] * FLAGS.utd_ratio,
                         sequence_length=FLAGS.horizon_length)
             batch = jax.tree.map(lambda x: x.reshape((
                 FLAGS.utd_ratio, config["batch_size"]) + x.shape[1:]), batch)
 
             agent, update_info["online_agent"] = agent.batch_update(batch)
-            
+            jax.block_until_ready((agent, update_info["online_agent"]))
+            total_update_time += time.time() - update_start
+
         if i % FLAGS.log_interval == 0:
             for key, info in update_info.items():
                 logger.log(info, key, step=log_step)
+            wandb.log({"total_update_time": total_update_time}, step=log_step)
             update_info = {}
 
         if i == FLAGS.online_steps - 1 or \
